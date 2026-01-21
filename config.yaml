@@ -1,5 +1,5 @@
 distributed:
-  addr: ""
+  addr: "127.0.0.1:6969"
   bootstrap_node: ""
   batch_period: 15000
   checkkeys_period: 30000
@@ -10,9 +10,9 @@ distributed:
     fixfingers_interval: 10000
 
 politeness:
-  max_active_queues: 512
+  max_active_queues: 128
   multiplier: 5
   session_budget: 5
-  timeout: 3000
+  timeout: 15000
 
 seed: seed.txt

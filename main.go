@@ -142,19 +142,14 @@ func main() {
 
 	http.Handle("/metrics", promhttp.Handler())
 	go func() {
-		logger.Fatalln(http.ListenAndServe(":8080", nil))
+		logger.Fatalln(http.ListenAndServe(conf.Metrics.Addr, nil))
 	}()
 
-	var frontier frontier.Frontier
-	if conf.Distributed.Addr != "" {
-		frontier = makeDistributedFrontier(logger, makeFrontier(conf.Politeness), conf.Distributed)
-	} else {
-		frontier = makeFrontier(conf.Politeness)
-	}
+	frontier := newFrontier(logger, conf)
 
 	urls, err := readSeed(conf.Seed)
 	if err != nil {
-		logger.Errorf("Can't parse URL: %s", err.Error())
+		logger.Errorf("Can't parse URL seed list: %s", err.Error())
 	}
 
 	for _, u := range urls {
@@ -185,6 +180,15 @@ func main() {
 	loop(logger, processed, toProcess, frontier)
 
 	wg.Wait()
+}
+
+func newFrontier(logger *zap.SugaredLogger, conf *Config) frontier.Frontier {
+	base := makeFrontier(conf.Politeness)
+
+	if conf.Distributed.Addr != "" {
+		return makeDistributedFrontier(logger, base, conf.Distributed)
+	}
+	return base
 }
 
 func makeDistributedFrontier(logger *zap.SugaredLogger, bfFrontier *frontier.BfFrontier, conf DistributedConf) frontier.Frontier {
@@ -258,7 +262,6 @@ func makeFrontier(conf PolitenessConf) *frontier.BfFrontier {
 	if err != nil {
 		panic(err.Error())
 	}
-
 	bloomDb, err := grocksdb.OpenDb(getDbOpts(), "data/bloom/")
 	if err != nil {
 		panic(err.Error())
@@ -266,7 +269,7 @@ func makeFrontier(conf PolitenessConf) *frontier.BfFrontier {
 
 	persistentStorage := rocksdb.NewRocksdbStorageWithEncoderDecoder[*boom.ScalableBloomFilter](bloomDb, encode, decode)
 	storage := inmem.NewSlidingStorage(persistentStorage, 1024)
-	//storage := inmem.NewInMemoryStorage[*boom.ScalableBloomFilter]()
+	//	storage := inmem.NewInMemoryStorage[*boom.ScalableBloomFilter]()
 	queues, err := qp.GetAll()
 	if err != nil {
 		panic(err)
@@ -283,7 +286,7 @@ func makeFrontier(conf PolitenessConf) *frontier.BfFrontier {
 		opts = append(opts, frontier.WithMaxActiveQueues(conf.MaxActiveQueues))
 	}
 
-	frontier := frontier.NewBfFrontier(qp, storage, opts...)
+	frontier := frontier.NewBfFrontier(frontier.InMemoryQueueProvider{}, storage, opts...)
 	frontier.LoadQueues(queues)
 	return frontier
 }

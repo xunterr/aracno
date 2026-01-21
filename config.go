@@ -36,9 +36,14 @@ type PolitenessConf struct {
 	TimeoutMs            int `koanf:"timeout"`
 }
 
+type MetricsConf struct {
+	Addr string `koanf:"addr"`
+}
+
 type Config struct {
 	Distributed DistributedConf `koanf:"distributed"`
 	Politeness  PolitenessConf  `koanf:"politeness"`
+	Metrics     MetricsConf     `koanf:"metrics"`
 	CrawlScope  string          `koanf:"scope"`
 	Seed        string          `koanf:"seed"`
 }
@@ -73,6 +78,7 @@ func ParseFlags() *pflag.FlagSet {
 	f.String("conf", "config.yaml", "configuration file")
 	f.String("distributed.addr", "", "defines node address")
 	f.String("distributed.bootstrap_node", "", "node to bootstrap with")
+	f.String("metrics.addr", ":8080", "prometheus endpoint addr")
 	f.String("seed", "", "seed list path")
 	f.String("scope", "", "crawl scope")
 

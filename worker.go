@@ -82,7 +82,7 @@ func (w *Worker) run(ctx context.Context) {
 func (w *Worker) filter(url *url.URL) error {
 	ok, err := w.filterChain.Test(url)
 	if err != nil {
-		return ErrCrawlForbidden
+		return err
 	}
 	if !ok {
 		return ErrCrawlForbidden

@@ -5,4 +5,5 @@ metrics.*
 log*
 *.png
 data/*
-
+config2.yaml
+node2

@@ -1,10 +1,11 @@
 package frontier
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"io"
 	"net/url"
 	"sync"
 	"time"
@@ -77,9 +78,9 @@ func NewDistributed(logger *zap.Logger, peer *p2p.Peer, frontier *BfFrontier, dh
 		opts: *defaultOpts,
 	}
 
-	peer.AddRequestHandler(URL_FOUND, d.urlFoundHandler)
-	peer.AddRequestHandler(KEYS_LOCK, d.keysLockHandler)
-	peer.AddStreamHandler(LOCK_NOTIFY, d.keyLockNotifyHandler)
+	peer.Handle(URL_FOUND, p2p.RpcHandle(d.urlFoundHandler))
+	peer.Handle(KEYS_LOCK, p2p.RpcHandle(d.keysLockHandler))
+	peer.Handle(LOCK_NOTIFY, d.keyLockNotifyHandler)
 
 	go d.dispatcherLoop(context.Background())
 	return d, nil
@@ -111,7 +112,7 @@ func (d *DistributedFrontier) Put(u *url.URL) error {
 		return err
 	}
 
-	if succ.Addr.String() == d.peer.GetAddr() {
+	if d.dht.IsLocal(succ) {
 		return d.frontier.Put(u)
 	} else {
 		return d.createBatch(succ.Addr.String(), u)
@@ -127,7 +128,7 @@ func (d *DistributedFrontier) checkKeys() {
 			continue
 		}
 
-		if succ.Addr.String() != d.peer.GetAddr() && !q.IsEmpty() {
+		if !d.dht.IsLocal(succ) && !q.IsEmpty() {
 			if keys, ok := repartitioned[succ.Addr.String()]; ok {
 				keys = append(keys, k)
 				repartitioned[succ.Addr.String()] = keys
@@ -143,28 +144,26 @@ func (d *DistributedFrontier) checkKeys() {
 	for k, v := range repartitioned {
 		go d.sendKeysLock(k, v)
 
-		conn, err := p2p.NewStreamWriter(d.peer, k).OpenStream(LOCK_NOTIFY)
-		if err != nil {
-			d.logger.Errorf("Error opening stream: %s", err.Error())
-			continue
-		}
+		go func(v []string) {
+			s, err := d.peer.Dial(k, LOCK_NOTIFY)
+			if err != nil {
+				d.logger.Errorf("Error opening stream: %s", err.Error())
+				return
+			}
 
-		var wg sync.WaitGroup
-		for _, e := range v {
-			wg.Add(1)
-			go func() {
-				d.sendKeyNotify(conn, e)
-				wg.Done()
-			}()
-		}
-
-		wg.Wait()
-		conn.Close()
+			for _, e := range v {
+				<-d.frontier.NotifyOnEnd(e)
+				err = d.sendKeyNotify(s, e)
+				if err != nil {
+					return
+				}
+			}
+			s.Close()
+		}(v)
 	}
 }
 
-func (d *DistributedFrontier) sendKeyNotify(conn net.Conn, key string) error {
-	<-d.frontier.NotifyOnEnd(key)
+func (d *DistributedFrontier) sendKeyNotify(s *p2p.Stream, key string) error {
 	bloom, err := d.frontier.bloom.getBloom(key)
 	if err != nil {
 		return err
@@ -178,17 +177,16 @@ func (d *DistributedFrontier) sendKeyNotify(conn net.Conn, key string) error {
 	d.logger.Logw(zapcore.InfoLevel,
 		"Finished processing key, notifying node.",
 		"key", key,
-		"node", conn.RemoteAddr().String())
+	)
 
 	data, err := proto.Marshal(notification)
 	if err != nil {
 		return err
 	}
 
-	err = p2p.WriteToStream(conn, data)
+	err = s.Send(p2p.MsgFromBytes(data))
 	if err != nil {
 		d.logger.Errorw("Error writing to stream",
-			"node", conn.RemoteAddr().String(),
 			"error", err.Error())
 		return err
 	}
@@ -196,8 +194,17 @@ func (d *DistributedFrontier) sendKeyNotify(conn net.Conn, key string) error {
 	return nil
 }
 
-func (d *DistributedFrontier) keyLockNotifyHandler(ctx p2p.Context, data chan []byte, rw *p2p.ResponseWriter) {
-	for req := range data {
+func (d *DistributedFrontier) keyLockNotifyHandler(ctx p2p.Context, s *p2p.Stream) {
+	for {
+		msg, err := s.Recv()
+		if err != nil {
+			return
+		}
+
+		req, err := io.ReadAll(msg.Body())
+		if err != nil {
+			return
+		}
 		d.logger.Info("Received unlock")
 		notif := &pb.KeyLockNotification{}
 		if err := proto.Unmarshal(req, notif); err != nil {
@@ -220,41 +227,56 @@ func (d *DistributedFrontier) sendKeysLock(node string, keys []string) error {
 		return err
 	}
 
-	request := &p2p.Request{
-		Scope:   KEYS_LOCK,
-		Payload: data,
-	}
+	request := p2p.MsgFromBytes(data)
 
-	res, err := p2p.NewRequestWriter(d.peer, node).Request(request)
+	s, err := d.peer.Dial(node, KEYS_LOCK)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	res, err := p2p.NewRpc(s).Request(request)
 	if err != nil {
 		return err
 	}
 
-	if res.IsError {
-		return errors.New(fmt.Sprintf("Remote node error: %s", string(res.Payload)))
+	p, err := io.ReadAll(res.Body())
+	if err != nil {
+		return err
+	}
+
+	if res.Status() != 0 {
+		return errors.New(fmt.Sprintf("Remote node error: %s", string(p)))
 	}
 
 	return nil
 }
 
-func (d *DistributedFrontier) keysLockHandler(ctx p2p.Context, data []byte, rw *p2p.ResponseWriter) {
+func (d *DistributedFrontier) keysLockHandler(ctx p2p.Context, req p2p.Request) p2p.Response {
+	p, err := io.ReadAll(req.Body())
+	if err != nil {
+		return p2p.Status(1, bytes.NewReader([]byte(err.Error())))
+	}
 	keys := &pb.UrlBatch{}
-	if err := proto.Unmarshal(data, keys); err != nil {
-		rw.Response(false, []byte(err.Error()))
-		return
+	if err := proto.Unmarshal(p, keys); err != nil {
+		return p2p.Status(1, bytes.NewReader([]byte(err.Error())))
 	}
 
 	for _, e := range keys.Url {
 		d.logger.Infof("Locking key: %s", e)
 		d.frontier.setQueueLock(e, true)
 	}
+	return p2p.Status(0, bytes.NewBuffer([]byte{}))
 }
 
-func (d *DistributedFrontier) urlFoundHandler(ctx p2p.Context, data []byte, rw *p2p.ResponseWriter) {
+func (d *DistributedFrontier) urlFoundHandler(ctx p2p.Context, req p2p.Request) p2p.Response {
+	p, err := io.ReadAll(req.Body())
+	if err != nil {
+		return p2p.Status(1, bytes.NewReader([]byte(err.Error())))
+	}
 	batch := &pb.UrlBatch{}
-	if err := proto.Unmarshal(data, batch); err != nil {
-		rw.Response(false, []byte{})
-		return
+	if err := proto.Unmarshal(p, batch); err != nil {
+		return p2p.Status(1, bytes.NewReader([]byte(err.Error())))
 	}
 
 	for _, e := range batch.Url {
@@ -266,7 +288,7 @@ func (d *DistributedFrontier) urlFoundHandler(ctx p2p.Context, data []byte, rw *
 		d.frontier.Put(url)
 	}
 
-	rw.Response(true, []byte{})
+	return p2p.Status(0, bytes.NewBuffer([]byte{}))
 }
 
 func (d *DistributedFrontier) createBatch(node string, u *url.URL) error {
@@ -290,7 +312,7 @@ func (d *DistributedFrontier) dispatcherLoop(ctx context.Context) {
 		for {
 			select {
 			case <-t:
-				go d.sendBatches(ctx)
+				go d.sendBatches()
 			case <-ctx.Done():
 				break
 			}
@@ -310,24 +332,24 @@ func (d *DistributedFrontier) dispatcherLoop(ctx context.Context) {
 	}()
 }
 
-func (d *DistributedFrontier) sendBatches(ctx context.Context) {
+func (d *DistributedFrontier) sendBatches() {
 	d.logger.Infof("Sending batches (%d)", len(d.batches))
 	d.batchMu.Lock()
 	defer d.batchMu.Unlock()
 	for k, v := range d.batches {
 		d.logger.Infof("Sending batch to node %s", k)
 
-		err := d.writeBatch(ctx, k, URL_FOUND, v)
+		err := d.writeBatch(k, v)
 		if err != nil {
 			d.logger.Infow("Failed to write to node %s: %s", k, err.Error())
 			continue
 		}
 
-		d.batches[k] = []string{}
+		delete(d.batches, k)
 	}
 }
 
-func (d *DistributedFrontier) writeBatch(ctx context.Context, node string, scope string, messages []string) error {
+func (d *DistributedFrontier) writeBatch(node string, messages []string) error {
 	batch := &pb.UrlBatch{
 		Url: messages,
 	}
@@ -337,17 +359,26 @@ func (d *DistributedFrontier) writeBatch(ctx context.Context, node string, scope
 		return err
 	}
 
-	req := &p2p.Request{
-		Scope:   scope,
-		Payload: batchBytes,
-	}
-
-	res, err := p2p.NewRequestWriter(d.peer, node).Request(req)
+	s, err := d.peer.Dial(node, URL_FOUND)
 	if err != nil {
 		return err
 	}
-	if res.IsError {
-		return errors.New(fmt.Sprintf("Peer %s returned error on batch send: %s", node, string(res.Payload)))
+	defer s.Close()
+
+	fmt.Printf("\nLENGTH OF BATCH: %d\n", len(batchBytes))
+	req := p2p.MsgFromBytes(batchBytes)
+	res, err := p2p.NewRpc(s).Request(req)
+	if err != nil {
+		return err
+	}
+
+	p, err := io.ReadAll(res.Body())
+	if err != nil {
+		return err
+	}
+
+	if res.Status() != 0 {
+		return fmt.Errorf("Peer %s returned error on batch send: %s", node, string(p))
 	}
 
 	return nil

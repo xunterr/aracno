@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/xunterr/aracno/internal/storage"
 	"github.com/xunterr/aracno/internal/storage/inmem"
 )
@@ -28,11 +27,6 @@ type InMemoryQueueProvider struct{}
 
 func (qp InMemoryQueueProvider) Get(host string) (storage.Queue[Url], error) {
 	return inmem.NewQueue[Url](), nil
-}
-
-type PersistentQueueProvider struct {
-	base string
-	db   *leveldb.DB
 }
 
 type bfFrontierOpts struct {
@@ -122,12 +116,12 @@ func NewBfFrontier(qp QueueProvider, bloomStorage BloomStorage, opts ...BfFronti
 		onQueueEnd:     make(map[string][]chan struct{}),
 	}
 
-	go func() {
-		t := time.Tick(time.Duration(time.Second * 2))
-		for range t {
-			f.displayDebug()
-		}
-	}()
+	//	go func() {
+	//		t := time.Tick(time.Duration(time.Second * 2))
+	//		for range t {
+	//			f.displayDebug()
+	//		}
+	//	}()
 
 	return f
 }

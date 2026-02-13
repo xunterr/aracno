@@ -8,9 +8,7 @@ import (
 	"sync"
 
 	p2p "github.com/xunterr/aracno/internal/net"
-	pb "github.com/xunterr/aracno/proto"
 	"go.uber.org/zap"
-	"google.golang.org/protobuf/proto"
 )
 
 type finger struct {
@@ -83,51 +81,49 @@ func WithVnodeNum(num int) DhtOption {
 type DHT struct {
 	logger *zap.SugaredLogger
 
-	peer *p2p.Peer
+	dialer p2p.Dialer
 
 	vnodes map[string]*vnode
 	vnMu   sync.Mutex
+
+	addr net.Addr
 }
 
-func NewDHT(logger *zap.Logger, peer *p2p.Peer, opts ...DhtOption) (*DHT, error) {
+func NewDHT(logger *zap.Logger, addr net.Addr, peer *p2p.Peer, opts ...DhtOption) (*DHT, error) {
 	do := defaultOpts()
 
 	for _, fn := range opts {
 		fn(&do)
 	}
 
-	addr, err := net.ResolveTCPAddr("tcp", peer.GetAddr())
-	if err != nil {
-		return nil, err
-	}
-
 	d := &DHT{
 		logger: logger.Sugar(),
-		peer:   peer,
+		dialer: peer,
 		vnodes: make(map[string]*vnode),
+		addr:   addr,
 	}
 
-	d.registerHandlers()
-	d.initVnodes(do, addr)
+	d.registerHandlers(peer)
+	d.initVnodes(do)
 
 	return d, nil
 }
 
-func (d *DHT) registerHandlers() {
-	d.peer.AddRequestHandler(FIND_SUCCESSOR, d.findSuccessorHandler)
-	d.peer.AddRequestHandler(UPDATE_PREDECESSOR, d.updatePredecessorHandler)
-	d.peer.AddRequestHandler(GET_SUCC_LIST, d.getSuccListHandler)
-	d.peer.AddRequestHandler(PING, d.pingHandler)
+func (d *DHT) registerHandlers(r p2p.Router) {
+	r.Handle(FIND_SUCCESSOR, p2p.RpcHandle(d.findSuccessorHandler))
+	r.Handle(UPDATE_PREDECESSOR, p2p.RpcHandle(d.updatePredecessorHandler))
+	r.Handle(GET_SUCC_LIST, p2p.RpcHandle(d.getSuccListHandler))
+	r.Handle(PING, p2p.RpcHandle(d.pingHandler))
 }
 
-func (d *DHT) initVnodes(opts dhtOpts, dhtAddr net.Addr) {
+func (d *DHT) initVnodes(opts dhtOpts) {
 	var prevNode *Node
 	for i := 0; i < opts.vnodeNum; i++ {
-		addr := fmt.Sprintf("%s:%d", dhtAddr.String(), i)
+		addr := fmt.Sprintf("%s:%d", d.addr.String(), i)
 		nodeId := d.MakeKey([]byte(addr))
 		node := &Node{
 			Id:   nodeId,
-			Addr: dhtAddr,
+			Addr: d.addr,
 		}
 
 		vnodeConf := vnodeConf{
@@ -136,9 +132,7 @@ func (d *DHT) initVnodes(opts dhtOpts, dhtAddr net.Addr) {
 			FixFingersInterval: opts.fixFingersInterval,
 		}
 
-		vnode := newVnode(d.logger.Desugar(), node, func(addr string) *p2p.RequestWriter {
-			return p2p.NewRequestWriter(d.peer, addr)
-		}, &vnodeConf)
+		vnode := newVnode(d.logger.Desugar(), node, d, &vnodeConf)
 
 		d.vnMu.Lock()
 		d.vnodes[string(nodeId)] = vnode
@@ -162,9 +156,11 @@ func (d *DHT) Join(addr string) error {
 	d.vnMu.Lock()
 	defer d.vnMu.Unlock()
 	for _, n := range d.vnodes {
-		go n.join(node)
+		err := n.join(node)
+		if err != nil {
+			return err
+		}
 	}
-
 	return nil
 }
 
@@ -193,127 +189,12 @@ func (d *DHT) findClosestVnode(key []byte) *vnode {
 	return prev
 }
 
+func (d *DHT) IsLocal(n *Node) bool {
+	return n.Addr.String() == d.addr.String()
+}
+
 func (d *DHT) MakeKey(from []byte) []byte {
 	id := sha1.New()
 	id.Write(from)
 	return id.Sum(nil)
-}
-
-func (d *DHT) getVnodeFromMetadata(metadata map[string][]byte) (*vnode, bool) {
-	nodeId, ok := metadata["to"]
-	if !ok {
-		return nil, false
-	}
-
-	d.vnMu.Lock()
-	node, ok := d.vnodes[string(nodeId)]
-	d.vnMu.Unlock()
-	return node, ok
-}
-
-func (d *DHT) findSuccessorHandler(ctx p2p.Context, data []byte, rw *p2p.ResponseWriter) {
-	vnode, ok := d.getVnodeFromMetadata(ctx.Metadata())
-	if !ok {
-		rw.Response(false, []byte{})
-		return
-	}
-
-	msg := &pb.Key{}
-	if err := proto.Unmarshal(data, msg); err != nil {
-		d.logger.Errorln(err.Error())
-		rw.Response(false, []byte{})
-		return
-	}
-
-	succ, err := vnode.FindSuccessor(msg.Key)
-	if err != nil {
-		d.logger.Errorln(err.Error())
-		rw.Response(false, []byte{})
-		return
-	}
-
-	res := &pb.Node{
-		Id:   succ.Id,
-		Addr: succ.Addr.String(),
-	}
-
-	resBytes, err := proto.Marshal(res)
-	if err != nil {
-		d.logger.Errorln(err.Error())
-		rw.Response(false, []byte{})
-		return
-	}
-
-	rw.Response(true, resBytes)
-}
-
-func (d *DHT) updatePredecessorHandler(ctx p2p.Context, data []byte, rw *p2p.ResponseWriter) {
-	vnode, ok := d.getVnodeFromMetadata(ctx.Metadata())
-	if !ok {
-		rw.Response(false, []byte{})
-		return
-	}
-
-	msg := &pb.Node{}
-	if err := proto.Unmarshal(data, msg); err != nil {
-		d.logger.Errorln(err.Error())
-		rw.Response(false, []byte{})
-		return
-	}
-
-	newPred, err := ToNodeWithID(msg.Addr, msg.Id)
-	if err != nil {
-		d.logger.Errorln(err.Error())
-		rw.Response(false, []byte{})
-		return
-	}
-
-	oldPred := vnode.pred
-	vnode.updatePredecessor(newPred)
-
-	res := &pb.Node{
-		Id:   oldPred.Id,
-		Addr: oldPred.Addr.String(),
-	}
-
-	resBytes, err := proto.Marshal(res)
-	if err != nil {
-		d.logger.Errorln(err.Error())
-		rw.Response(false, []byte{})
-		return
-	}
-
-	rw.Response(true, resBytes)
-}
-
-func (d *DHT) getSuccListHandler(ctx p2p.Context, data []byte, rw *p2p.ResponseWriter) {
-	vnode, ok := d.getVnodeFromMetadata(ctx.Metadata())
-	if !ok {
-		rw.Response(false, []byte{})
-		return
-	}
-
-	nodes := make([]*pb.Node, len(vnode.succList))
-	for i, e := range vnode.succList {
-		nodes[i] = &pb.Node{
-			Id:   e.Id,
-			Addr: e.Addr.String(),
-		}
-	}
-
-	succList := &pb.SuccList{
-		Node: nodes,
-	}
-
-	res, err := proto.Marshal(succList)
-	if err != nil {
-		rw.Response(false, []byte(err.Error()))
-		return
-	}
-
-	rw.Response(true, res)
-}
-
-func (d *DHT) pingHandler(ctx p2p.Context, data []byte, rw *p2p.ResponseWriter) {
-	rw.Response(true, []byte("PONG"))
 }

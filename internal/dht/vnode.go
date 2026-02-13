@@ -5,7 +5,6 @@ import (
 	"math/big"
 	"time"
 
-	p2p "github.com/xunterr/aracno/internal/net"
 	"go.uber.org/zap"
 )
 
@@ -15,8 +14,6 @@ type vnodeConf struct {
 	FixFingersInterval int
 }
 
-type rwProvider func(addr string) *p2p.RequestWriter
-
 type vnode struct {
 	logger      *zap.SugaredLogger
 	self        *Node
@@ -25,10 +22,10 @@ type vnode struct {
 	succ        *Node
 	pred        *Node
 
-	rw rwProvider
+	dht *DHT
 }
 
-func newVnode(logger *zap.Logger, self *Node, rw rwProvider, conf *vnodeConf) *vnode {
+func newVnode(logger *zap.Logger, self *Node, dht *DHT, conf *vnodeConf) *vnode {
 	fingerTable := initFingerTable(self)
 	succList := initSuccList(conf.SuccListLength, self)
 	v := &vnode{
@@ -38,7 +35,7 @@ func newVnode(logger *zap.Logger, self *Node, rw rwProvider, conf *vnodeConf) *v
 		fingerTable: fingerTable,
 		succList:    succList,
 		pred:        self,
-		rw:          rw,
+		dht:         dht,
 	}
 
 	go func() {
@@ -97,7 +94,7 @@ func getFingerId(n []byte, k, m int) []byte {
 }
 
 func (d *vnode) join(n *Node) error {
-	succ, err := d.findSuccessorRPC(n, d.self.Id)
+	succ, err := d.dht.findSuccessorRPC(n, d.self.Id)
 	if err != nil {
 		return err
 	}
@@ -108,7 +105,7 @@ func (d *vnode) join(n *Node) error {
 
 func (d *vnode) stabilize() error {
 	d.refreshSuccessors()
-	succPred, err := d.updatePredecessorRPC(d.fingerTable[0].succ, d.self)
+	succPred, err := d.dht.updatePredecessorRPC(d.fingerTable[0].succ, d.self)
 	if err != nil {
 		d.logger.Infow("Successor is down!", zap.String("node", d.fingerTable[0].succ.Addr.String()))
 		return err
@@ -141,7 +138,7 @@ func (d *vnode) updatePredecessor(p *Node) {
 }
 
 func (d *vnode) isNodeAlive(node *Node) bool {
-	err := d.pingRPC(node)
+	err := d.dht.pingRPC(node)
 	return err == nil
 }
 
@@ -155,7 +152,7 @@ func (d *vnode) updateFinger(i int, s *Node) {
 func (d *vnode) refreshSuccessors() error {
 	currSucc := 0
 	for currSucc < len(d.succList) {
-		succList, err := d.getSuccListRPC(d.fingerTable[0].succ)
+		succList, err := d.dht.getSuccListRPC(d.fingerTable[0].succ)
 		if err != nil {
 			d.logger.Infow("Successor is down!", zap.String("node", d.fingerTable[0].succ.Addr.String()))
 
@@ -194,7 +191,7 @@ func (d *vnode) FindSuccessor(key []byte) (*Node, error) {
 		if bytes.Compare(d.self.Id, n.Id) == 0 {
 			return d.fingerTable[0].succ, nil
 		} else {
-			succ, err := d.findSuccessorRPC(n, key)
+			succ, err := d.dht.findSuccessorRPC(n, key)
 			if err != nil {
 				step++
 				continue

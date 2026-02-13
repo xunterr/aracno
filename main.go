@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"net/url"
@@ -192,11 +193,19 @@ func newFrontier(logger *zap.SugaredLogger, conf *Config) frontier.Frontier {
 }
 
 func makeDistributedFrontier(logger *zap.SugaredLogger, bfFrontier *frontier.BfFrontier, conf DistributedConf) frontier.Frontier {
-	peer := p2p.NewPeer(logger.Desugar(), conf.Addr)
+	t := p2p.NewTcpTransport()
+	peer := p2p.NewPeer(t)
 
-	go peer.Listen(context.Background())
+	go func() {
+		logger.Fatal(peer.Run(conf.Addr))
+	}()
 
-	dht, err := makeDHT(logger.Desugar(), peer, conf.Dht)
+	addr, err := net.ResolveTCPAddr("tcp", conf.Addr)
+	if err != nil {
+		logger.Fatalln(err.Error())
+	}
+
+	dht, err := makeDHT(logger.Desugar(), addr, peer, conf.Dht)
 	if err != nil {
 		logger.Fatalln(err)
 		return nil
@@ -221,7 +230,7 @@ func makeDistributedFrontier(logger *zap.SugaredLogger, bfFrontier *frontier.BfF
 	return distributedFrontier
 }
 
-func makeDHT(logger *zap.Logger, peer *p2p.Peer, conf DhtConf) (*dht.DHT, error) {
+func makeDHT(logger *zap.Logger, addr net.Addr, peer *p2p.Peer, conf DhtConf) (*dht.DHT, error) {
 	options := []struct {
 		condition bool
 		option    dht.DhtOption
@@ -239,7 +248,7 @@ func makeDHT(logger *zap.Logger, peer *p2p.Peer, conf DhtConf) (*dht.DHT, error)
 		}
 	}
 
-	table, err := dht.NewDHT(logger, peer, opts...)
+	table, err := dht.NewDHT(logger, addr, peer, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +339,7 @@ func loop(logger *zap.SugaredLogger, processed chan result, urls chan resource, 
 			total.Inc()
 			if r.err != nil {
 				if r.err != ErrCrawlForbidden {
-					logger.Errorf("Error processing url: %s - %s", r.url, r.err)
+					//					logger.Errorf("Error processing url: %s - %s", r.url, r.err)
 				}
 
 				if _, isReqErr := r.err.(*RequestError); isReqErr {

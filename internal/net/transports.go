@@ -7,9 +7,15 @@ import (
 	"github.com/xunterr/tinynet"
 )
 
-type Transport interface {
-	Dial(addr string) (net.Conn, error)
-	Listen(addr string) (Listener, error)
+type StreamTransport interface {
+	Dial(string) (net.Conn, error)
+	Listen(string) (Listener, error)
+}
+
+type DatagramTransport interface {
+	Send(string, []byte) (int, error)
+	Recv([]byte) (int, net.Addr, error)
+	Close() error
 }
 
 type Listener interface {
@@ -21,23 +27,16 @@ type TcpConn struct {
 }
 
 type TcpListener struct {
-	c chan net.Conn
+	connCh chan net.Conn
+	errCh  chan error
 }
 
 func (l *TcpListener) Accept() (net.Conn, error) {
 	select {
-	case conn := <-l.c:
-		return conn, nil
-	}
-}
-
-func (l *TcpListener) listen(c *tinynet.Conn) error {
-	for {
-		s, err := c.AcceptStream()
-		if err != nil {
-			return err
-		}
-		l.c <- &TcpConn{Stream: s}
+	case c := <-l.connCh:
+		return c, nil
+	case err := <-l.errCh:
+		return nil, err
 	}
 }
 
@@ -67,7 +66,6 @@ func (t *TcpTransport) Dial(addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	s, err := conn.OpenStream()
 	if err != nil {
 		return nil, err
@@ -78,29 +76,67 @@ func (t *TcpTransport) Dial(addr string) (net.Conn, error) {
 
 func (t *TcpTransport) Listen(addr string) (Listener, error) {
 	l := &TcpListener{
-		c: make(chan net.Conn),
+		connCh: make(chan net.Conn),
+		errCh:  make(chan error),
 	}
-	t.n.Listen(addr)
+	if err := t.n.Listen(addr); err != nil {
+		return nil, err
+	}
+
 	go t.loop(l)
 	return l, nil
 }
 
 func (t *TcpTransport) loop(l *TcpListener) {
-	n := t.n.OnConn()
-	go func() {
-		for {
-			_, err := t.n.Accept()
-			if err != nil {
-				continue
-			}
-		}
-	}()
 	for {
-		select {
-		case c := <-n:
-			go func(c *tinynet.Conn) {
-				l.listen(c)
-			}(c)
+		c, err := t.n.Accept()
+		if err != nil {
+			l.errCh <- err
+			continue
 		}
+		go t.accept(c, l)
 	}
+}
+
+func (t *TcpTransport) accept(c *tinynet.Conn, l *TcpListener) {
+	for {
+		s, err := c.AcceptStream()
+		if err != nil {
+			c.Close()
+			l.errCh <- err
+			continue
+		}
+
+		l.connCh <- &TcpConn{Stream: s}
+	}
+}
+
+type UDPTransport struct {
+	conn *net.UDPConn
+}
+
+func ListenUDP(addr *net.UDPAddr) (*UDPTransport, error) {
+	c, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return &UDPTransport{
+		conn: c,
+	}, nil
+}
+
+func (t *UDPTransport) Send(addr string, data []byte) (int, error) {
+	udpAddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return 0, err
+	}
+	return t.conn.WriteTo(data, udpAddr)
+}
+
+func (t *UDPTransport) Recv(b []byte) (int, net.Addr, error) {
+	return t.conn.ReadFrom(b)
+}
+
+func (t *UDPTransport) Close() error {
+	return t.conn.Close()
 }

@@ -101,13 +101,13 @@ func UnmarshalMap(r io.Reader) (map[string][]byte, error) {
 	return m, nil
 }
 
-func ReadHeader(r io.Reader) (Header, error) {
+func ReadHeader(r io.Reader) (Header, int, error) {
 	bytes, err := ReadPrefixed(r)
 	if err != nil {
-		return Header{}, err
+		return Header{}, len(bytes), err
 	}
 	_, h := parseHeader(bytes)
-	return h, nil
+	return h, len(bytes), nil
 }
 
 func parseHeader(bytes []byte) (int, Header) {

@@ -36,13 +36,13 @@ type Router interface {
 }
 
 type Peer struct {
-	t Transport
+	t StreamTransport
 
 	hMu sync.Mutex
 	h   map[string]HandleFunc
 }
 
-func NewPeer(t Transport) *Peer {
+func NewPeer(t StreamTransport) *Peer {
 	return &Peer{
 		t: t,
 		h: make(map[string]HandleFunc),

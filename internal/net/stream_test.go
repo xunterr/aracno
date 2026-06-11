@@ -10,37 +10,7 @@ import (
 	"github.com/xunterr/aracno/internal/net/protocol"
 )
 
-type fakeFramer struct {
-	frames []frame
-}
-
-func (f *fakeFramer) WriteFrame(frame frame) (int, error) {
-	f.frames = append(f.frames, frame)
-	return len(frame.body), nil
-}
-
-func (f *fakeFramer) ReadFrame() (frame, error) {
-	if len(f.frames) > 0 {
-		frame := f.frames[0]
-		f.frames = f.frames[1:]
-		return frame, nil
-	}
-	return frame{}, io.EOF
-}
-
-func (f *fakeFramer) Close() error {
-	return nil
-}
-
-func (f *fakeFramer) Flush() error {
-	return nil
-}
-
-func (f *fakeFramer) MaxSize() int {
-	return 0
-}
-
-func TestStreamSend(t *testing.T) {
+func TestChunkify(t *testing.T) {
 	tests := []struct {
 		name      string
 		p         []byte
@@ -55,113 +25,65 @@ func TestStreamSend(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := &fakeFramer{
-				frames: make([]frame, 0),
-			}
-			s := &Stream{
-				f:         f,
+			frames := make([]frame, 0)
+			chunker := chunker{
 				chunkSize: tt.chunkSize,
+				emit: func(_ io.Writer, f frame) (int, error) {
+					frames = append(frames, f)
+					return 0, nil
+				},
 			}
 
-			err := s.Send(MsgFromBytes(tt.p))
+			err := chunker.Chunkify(bytes.NewReader(tt.p), nil)
 			if err != nil {
 				t.Fatal(err.Error())
 			}
 
-			est := float64(len(tt.p)) / float64(s.chunkSize)
+			est := float64(len(tt.p)) / float64(chunker.chunkSize)
 			want := int(math.Ceil(est))
-			if len(f.frames) != want {
-				t.Fatalf("wrong frame number: have: %d, want: %d", len(f.frames), want)
+			if len(frames) != want {
+				t.Fatalf("wrong frame number: have: %d, want: %d", len(frames), want)
 			}
 
 			var prevHadMore bool
-			for i, frame := range f.frames {
+			for i, frame := range frames {
 				if i > 0 && !prevHadMore {
-					t.Fatalf("wrong MORE order, frames: %+v", f.frames)
+					t.Fatalf("wrong MORE order, frames: %+v", frames)
 				}
 				prevHadMore = isMore(frame.tlvs)
 			}
 			if prevHadMore {
-				t.Fatalf("last frame should not have MORE flag, frames: %+v", f.frames)
+				t.Fatalf("last frame should not have MORE flag, frames: %+v", frames)
 			}
 		})
 	}
 }
 
-func setupRecv() *Stream {
-	f := &fakeFramer{
-		frames: []frame{
-			{typ: protocol.FrameData, body: []byte{1}, tlvs: []protocol.Tlv{{Type: protocol.TlvMore}}},
-			{typ: protocol.FrameData, body: []byte{2}, tlvs: []protocol.Tlv{{Type: protocol.TlvMore}}},
-			{typ: protocol.FrameData, body: []byte{3}},
-			{typ: protocol.FrameData, body: []byte{4}, tlvs: []protocol.Tlv{{Type: protocol.TlvMore}}},
-			{typ: protocol.FrameData, body: []byte{5}, tlvs: []protocol.Tlv{{Type: protocol.TlvMore}}},
-			{typ: protocol.FrameData, body: []byte{6}},
-			{typ: protocol.FrameData, body: []byte{7}},
+func setupReader() *dataReader {
+	frames := []frame{
+		{typ: protocol.FrameData, body: []byte{1}, tlvs: []protocol.Tlv{{Type: protocol.TlvMore}}},
+		{typ: protocol.FrameData, body: []byte{2}, tlvs: []protocol.Tlv{{Type: protocol.TlvMore}}},
+		{typ: protocol.FrameData, body: []byte{3}},
+	}
+
+	i := 0
+
+	return &dataReader{
+		nextData: func() (frame, error) {
+			f := frames[i]
+			i++
+			return f, nil
 		},
-	}
-	return &Stream{
-		f:         f,
-		chunkSize: 5,
+		buf: bytes.NewBuffer([]byte{}),
 	}
 }
 
-func recvFull(s *Stream) ([]byte, error) {
-	msg, err := s.Recv()
-	if err != nil {
-		return nil, err
-	}
-	return io.ReadAll(msg.Body())
-}
-
-func TestStreamRecv(t *testing.T) {
+func TestReader(t *testing.T) {
 	t.Run("io_compliance", func(t *testing.T) {
-		s := setupRecv()
-		msg, err := s.Recv()
+		r := setupReader()
+		err := iotest.TestReader(r, []byte{1, 2, 3})
 		if err != nil {
 			t.Fatal(err.Error())
-		}
-
-		err = iotest.TestReader(msg.Body(), []byte{1, 2, 3})
-		if err != nil {
-			t.Fatal(err.Error())
-		}
-	})
-
-	t.Run("multiple", func(t *testing.T) {
-		s := setupRecv()
-		msgs := [][]byte{
-			{1, 2, 3},
-			{4, 5, 6},
-			{7},
-		}
-
-		for _, m := range msgs {
-			p, err := recvFull(s)
-			if err != nil {
-				t.Fatal(err.Error())
-			}
-			if !bytes.Equal(p, m) {
-				t.Fatalf("wrong payload: have: %v, want: %v", p, m)
-			}
-		}
-	})
-
-	t.Run("drain", func(t *testing.T) {
-		s := setupRecv()
-		_, err := s.Recv()
-		if err != nil {
-			t.Fatal(err.Error())
-		}
-
-		p, err := recvFull(s)
-		if err != nil {
-			t.Fatal(err.Error())
-		}
-
-		want := []byte{4, 5, 6}
-		if !bytes.Equal(p, want) {
-			t.Fatalf("wrong payload: have: %v, want: %v", p, want)
 		}
 	})
 }

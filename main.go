@@ -4,22 +4,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"fmt"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
 	_ "net/http/pprof"
+	"net/netip"
 	"net/url"
 	"os"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/linxGnu/grocksdb"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	boom "github.com/tylertreat/BoomFilters"
-	"github.com/xunterr/aracno/internal/dht"
+	"github.com/xunterr/aracno/internal/cluster"
+	"github.com/xunterr/aracno/internal/cluster/swim"
 	"github.com/xunterr/aracno/internal/fetcher"
 	"github.com/xunterr/aracno/internal/filter"
 	"github.com/xunterr/aracno/internal/frontier"
@@ -200,70 +203,57 @@ func makeDistributedFrontier(logger *zap.SugaredLogger, bfFrontier *frontier.BfF
 		logger.Fatal(peer.Run(conf.Addr))
 	}()
 
-	addr, err := net.ResolveTCPAddr("tcp", conf.Addr)
+	addr, err := netip.ParseAddrPort(conf.Addr)
 	if err != nil {
 		logger.Fatalln(err.Error())
 	}
 
-	dht, err := makeDHT(logger.Desugar(), addr, peer, conf.Dht)
+	uuid := uuid.New()
+	id, _ := uuid.MarshalBinary()
+
+	udp, err := p2p.ListenUDP(net.UDPAddrFromAddrPort(addr))
 	if err != nil {
-		logger.Fatalln(err)
 		return nil
 	}
 
-	var opts []frontier.DistributedOption
-	if conf.CheckKeysPeriodMs > 0 {
-		opts = append(opts, frontier.WithCheckKeysPeriod(conf.CheckKeysPeriodMs))
+	clust, err := swim.NewSwimCluster(swim.SelfInfo{
+		Id:   id,
+		Addr: addr,
+	}, swim.WithTransport(swim.NewTransport(peer, udp, int(addr.Port()))))
+	if err != nil {
+		logger.Fatalf("Failed to init cluster: %s", err.Error())
+		return nil
 	}
+
+	portBytes := binary.BigEndian.AppendUint16(make([]byte, 0, 4), addr.Port())
+	clust.SetMeta(portBytes)
+	if conf.Bootstrap != "" {
+		bootstrapAddr, err := netip.ParseAddrPort(conf.Bootstrap)
+		if err != nil {
+			logger.Fatalln(err.Error())
+		}
+		err = clust.Join(bootstrapAddr)
+		if err != nil {
+			logger.Fatalf("Failed to join a cluster: %s", err.Error())
+			return nil
+		}
+	}
+
+	router := cluster.NewRingRouter(clust, cluster.UseDefaultPartitionStrategy(byte(conf.VnodeNum)))
+	var opts []frontier.DistributedOption
 	if conf.BatchPeriodMs > 0 {
 		opts = append(opts, frontier.WithBatchPeriod(conf.BatchPeriodMs))
 	}
 
-	distributedFrontier, err := frontier.NewDistributed(logger.Desugar(), peer, bfFrontier, dht, opts...)
+	distributedFrontier, err := frontier.NewDistributed(logger.Desugar(), peer, //hell
+		bfFrontier, clust, router, opts...)
+
 	if err != nil {
-		logger.Fatalln("Failed to init dispatcher: %s", err.Error())
+		logger.Fatalf("Failed to init dispatcher: %s", err.Error())
 		return nil
 	}
 
-	bootstrap(logger, conf.Bootstrap, distributedFrontier)
-
 	return distributedFrontier
-}
-
-func makeDHT(logger *zap.Logger, addr net.Addr, peer *p2p.Peer, conf DhtConf) (*dht.DHT, error) {
-	options := []struct {
-		condition bool
-		option    dht.DhtOption
-	}{
-		{conf.FixFingersInterval > 0, dht.WithFixFingersIntervaal(conf.FixFingersInterval)},
-		{conf.StabilizeInterval > 0, dht.WithStabilizeInterval(conf.StabilizeInterval)},
-		{conf.SuccListLength > 0, dht.WithSuccListLength(conf.SuccListLength)},
-		{conf.VnodeNum > 0, dht.WithVnodeNum(conf.VnodeNum)},
-	}
-
-	var opts []dht.DhtOption
-	for _, opt := range options {
-		if opt.condition {
-			opts = append(opts, opt.option)
-		}
-	}
-
-	table, err := dht.NewDHT(logger, addr, peer, opts...)
-	if err != nil {
-		return nil, err
-	}
-
-	return table, nil
-}
-
-func bootstrap(logger *zap.SugaredLogger, addr string, distributedFrontier *frontier.DistributedFrontier) {
-	fmt.Printf("Node to bootstrap from: %s\n", addr)
-	if len(addr) > 0 {
-		err := distributedFrontier.Bootstrap(addr)
-		if err != nil {
-			logger.Infof("Failed to bootstrap from node %s: %s", addr, err.Error())
-		}
-	}
 }
 
 func makeFrontier(conf PolitenessConf) *frontier.BfFrontier {
@@ -295,7 +285,7 @@ func makeFrontier(conf PolitenessConf) *frontier.BfFrontier {
 		opts = append(opts, frontier.WithMaxActiveQueues(conf.MaxActiveQueues))
 	}
 
-	frontier := frontier.NewBfFrontier(frontier.InMemoryQueueProvider{}, storage, opts...)
+	frontier := frontier.NewBfFrontier(qp, storage, opts...)
 	frontier.LoadQueues(queues)
 	return frontier
 }

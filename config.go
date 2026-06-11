@@ -14,19 +14,11 @@ import (
 	"github.com/spf13/pflag"
 )
 
-type DhtConf struct {
-	VnodeNum           int `koanf:"vnode_num"`
-	SuccListLength     int `koanf:"succlist_length"`
-	StabilizeInterval  int `koanf:"stabilize_interval"`
-	FixFingersInterval int `koanf:"fixfingers_interval"`
-}
-
 type DistributedConf struct {
-	Addr              string  `koanf:"addr"`
-	Bootstrap         string  `koanf:"bootstrap_node"`
-	BatchPeriodMs     int     `koanf:"batch_period"`
-	CheckKeysPeriodMs int     `koanf:"checkkeys_period"`
-	Dht               DhtConf `koanf:"dht"`
+	Addr          string `koanf:"addr"`
+	Bootstrap     string `koanf:"bootstrap_node"`
+	BatchPeriodMs int    `koanf:"batch_period"`
+	VnodeNum      int    `koanf:"vnode_num"`
 }
 
 type PolitenessConf struct {

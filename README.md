@@ -21,7 +21,7 @@ To build aracno, you need to:
 2. Build: `go build`
 
 ## Monitoring with Prometheus
-Aracno exposes a Prometheus scrape endpoint on port 8080. The provided metrics include the total number of crawled pages as well as the number of successfully crawled ones.
+Aracno exposes a Prometheus scrape endpoint on port `8080` (by default). The provided metrics include a total number of crawled pages as well as the number of successfully crawled ones.
 
 ## Configuration
 Place your configuration in the `config.yaml` file.
@@ -36,13 +36,7 @@ Place your configuration in the `config.yaml` file.
 | distributed.addr | The address the node listens on. Distributed mode is disabled if left empty | (empty)
 | distributed.bootstrap_node | The address of a node in the network to join. Leave empty if this node is the first | (empty)
 | distributed.batch_period	| The interval (in milliseconds) for sending URL batches to another node | 40000
-| distributed.checkkeys_period	| The interval (in milliseconds) for checking whether keys (hosts) still belong to this node | 30000
-| distributed.dht.vnode_num |	The number of virtual nodes per physical node. A higher value improves key distribution but increases network usage | 16
-| distributed.dht.succlist_length |	The number of successors a node should be aware of in the ring. This affects fault tolerance. It is recommended that this parameter be set to _log(n)_, where _n_ is the number of nodes in the network | 2
-|	distributed.dht.stabilize_interval | The interval (in milliseconds) for checking predecessor and successor nodes | 15000
-| distributed.dht.fixfingers_interval |	The interval (in milliseconds) for fixing fingers in the Chord ring. Faster fixes keep fingers up to date, reducing the number of hops per request | 15000
-
-
-
+| distributed.vnode_num |	The number of virtual nodes per physical node. A higher value improves key distribution but increases network usage | 16
+| metrics.addr | Prometheus endpoint address | 8080 |
 ## Contribution
 Contributions are highly appreciated. Feel free to open a new issue or submit a pull request.

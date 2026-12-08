@@ -1,0 +1,38 @@
+syntax = "proto3";
+package distkv.v1;
+option go_package = "github.com/xunterr/aracno/proto/distkv/v1;distkvv1";
+
+// A simple client API for the default proxy
+message WriteRequest {
+  uint64 token = 1;
+  map<string, TableWrite> tables = 2;
+}
+
+message TableWrite {
+  repeated RowWrite rows = 1;
+}
+
+message RowWrite {
+  bytes key = 1;
+  oneof op {
+    bytes put = 2;
+    Delete delete = 3;
+  }
+}
+
+message Delete {}
+
+message WriteResponse {
+  string error = 1;
+  OpResult opRes = 2;
+}
+
+message OpResult {
+  bytes val = 1;
+  repeated NodeErr errs = 2; 
+}
+
+message NodeErr {
+  bytes nodeId = 1;
+  string err = 2;
+}

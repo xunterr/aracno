@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xunterr/aracno/internal/cluster"
-	p2p "github.com/xunterr/aracno/internal/net"
-	pb "github.com/xunterr/aracno/proto"
+	"github.com/xunterr/aracno/pkg/cluster"
+	p2p "github.com/xunterr/aracno/pkg/net"
+	pb "github.com/xunterr/aracno/proto/frontier/v1"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
@@ -38,7 +38,7 @@ type DistributedFrontier struct {
 	logger *zap.SugaredLogger
 
 	peer    *p2p.Peer
-	router  cluster.Router
+	ring    *cluster.Ring
 	cluster cluster.Cluster
 	opts    distributedOptions
 
@@ -50,13 +50,13 @@ type DistributedFrontier struct {
 
 type DistributedConfig struct {
 	Peer    *p2p.Peer
-	Router  cluster.Router
+	Ring    *cluster.Ring
 	Cluster cluster.Cluster
 }
 
 func NewDistributed(logger *zap.Logger, peer *p2p.Peer,
 	frontier *BfFrontier, cluster cluster.Cluster,
-	router cluster.Router, opts ...DistributedOption) (*DistributedFrontier, error) {
+	ring *cluster.Ring, opts ...DistributedOption) (*DistributedFrontier, error) {
 
 	defaultOpts := &distributedOptions{
 		batchPeriodMs: 40_000,
@@ -69,7 +69,7 @@ func NewDistributed(logger *zap.Logger, peer *p2p.Peer,
 	d := &DistributedFrontier{
 		logger:   logger.Sugar(),
 		peer:     peer,
-		router:   router,
+		ring:     ring,
 		cluster:  cluster,
 		frontier: frontier,
 		batches:  make(map[string][]string),
@@ -100,12 +100,15 @@ func (d *DistributedFrontier) MarkProcessed(u *url.URL) error {
 }
 
 func (d *DistributedFrontier) Put(u *url.URL) error {
-	succ, err := d.router.Resolve([]byte(toId(u)))
+	succ, err := d.ring.Resolve(cluster.MakeToken([]byte(toId(u))), 1)
 	if err != nil {
 		return err
 	}
+	if len(succ) < 1 {
+		return nil
+	}
 
-	if succ == nil || d.cluster.Local().Equals(succ) {
+	if succ == nil || d.cluster.Local().Equals(succ[0]) {
 		return d.frontier.Put(u)
 	} else {
 		d.batch(u)
@@ -169,12 +172,15 @@ func (d *DistributedFrontier) sendBatches() {
 	d.batchMu.Lock()
 	defer d.batchMu.Unlock()
 	for k, v := range d.batches {
-		succ, err := d.router.Resolve([]byte(k))
+		succ, err := d.ring.Resolve(cluster.MakeToken([]byte(k)), 1)
 		if err != nil {
 			d.logger.Infow("Failed to write to node %s: %s", k, err.Error())
 			continue
 		}
-		err = d.writeBatch(succ.Addr(), v)
+		if len(succ) < 1 {
+			continue
+		}
+		err = d.writeBatch(succ[0].Addr(), v)
 		if err != nil {
 			d.logger.Infow("Failed to write to node %s: %s", k, err.Error())
 			continue

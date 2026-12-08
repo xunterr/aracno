@@ -1,0 +1,7 @@
+syntax = "proto3";
+package frontier.v1;
+option go_package = "github.com/xunterr/aracno/proto/frontier/v1;frontierv1;";
+
+message UrlBatch {
+  repeated string url = 1;
+}

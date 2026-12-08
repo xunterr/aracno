@@ -1,0 +1,66 @@
+syntax = "proto3";
+package distkv.v1;
+option go_package = "github.com/xunterr/aracno/proto/distkv/v1;distkvv1";
+
+message Mutation {
+  bytes part_key = 1;
+  map<string, Rows> updates = 2;
+}
+
+message MutationResult{}
+
+message Rows {
+  repeated Row rows = 1;
+}
+
+message Row {
+  bytes key = 1;
+  bytes raw = 2;
+}
+
+message Query {
+  bytes part_key = 1;
+  map<string, Selector> selectors = 2;
+}
+
+message Selector {
+  oneof selector {
+    MultiKeySelector multiKeySelector = 1;
+    RangeSelector rangeSelector = 2;
+  }
+}
+
+message MultiKeySelector {
+  repeated bytes keys = 1;
+}
+
+message RangeSelector {
+  Range range = 1;
+  uint64 limit = 2;
+}
+
+message QueryResult {
+  map<string, Rows> entries = 1;
+}
+
+message TreeNode {
+  Range range = 1;
+  bytes hash = 2;
+  uint32 depth = 3;
+}
+
+message TreeConf {
+  Range range = 1;
+  string table = 2;
+  uint32 depth = 3;
+}
+
+message Range {
+  bytes start = 1;
+  bytes end = 2;
+}
+
+message TransferHeader {
+  string table = 1;
+  Range range = 2;
+}

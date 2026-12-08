@@ -1,86 +1,53 @@
 package frontier
 
 import (
-	"bufio"
-	"bytes"
 	"sync"
 
-	boom "github.com/tylertreat/BoomFilters"
-	"github.com/xunterr/aracno/internal/storage"
+	"github.com/xunterr/aracno/pkg/storage"
 )
 
-type BloomStorage storage.Storage[*boom.ScalableBloomFilter]
-
-type bloom struct {
-	mu      sync.Mutex
-	storage BloomStorage
+type Bloom interface {
+	Add(e []byte)
+	Has(e []byte) bool
 }
 
-func newBloom(storage BloomStorage) *bloom {
-	return &bloom{
-		storage: storage,
+type DefaultBloomStorage[B Bloom] struct {
+	s        storage.Set[string, B]
+	mu       sync.Mutex
+	newBloom func() B
+}
+
+func NewDefaultBloomStorage[B Bloom](s storage.Set[string, B], newBloom func() B) *DefaultBloomStorage[B] {
+	return &DefaultBloomStorage[B]{
+		s:        s,
+		newBloom: newBloom,
 	}
 }
 
-func (b *bloom) addBloom(key string, entry []byte) error {
+func (b *DefaultBloomStorage[B]) Add(key string, entry []byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	bloom, err := b.storage.Get(key)
+	bloom, err := b.s.Get(key)
 	if err != nil {
-		if err != storage.NoSuchKeyError {
+		if _, ok := err.(*storage.NoSuchKeyError); !ok {
 			return err
 		}
-		bloom = boom.NewDefaultScalableBloomFilter(0.01)
+		bloom = b.newBloom()
 	}
 	bloom.Add(entry)
-	return b.storage.Put(key, bloom)
+	return b.s.Set(key, bloom)
 }
 
-func (b *bloom) checkBloom(key string, entry []byte) (bool, error) {
+func (b *DefaultBloomStorage[B]) Has(key string, entry []byte) (bool, error) {
 	b.mu.Lock()
-	bloom, err := b.storage.Get(key)
+	bloom, err := b.s.Get(key)
 	b.mu.Unlock()
 	if err != nil {
-		if err != storage.NoSuchKeyError {
-			return false, err
+		if _, ok := err.(*storage.NoSuchKeyError); ok {
+			return false, nil
 		}
-		return false, nil
+		return false, err
 	}
 
-	return bloom.Test(entry), nil
-}
-
-func (b *bloom) setBloom(key string, bloom []byte) error { //this library doesn't allow for merging two bloom filters
-	r := bytes.NewReader(bloom)
-	bl := boom.NewDefaultScalableBloomFilter(0.1)
-	_, err := bl.ReadFrom(r)
-	if err != nil {
-		return err
-	}
-
-	b.mu.Lock()
-	err = b.storage.Put(key, bl)
-	b.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (b *bloom) getBloom(key string) ([]byte, error) {
-	b.mu.Lock()
-	bloom, err := b.storage.Get(key)
-	b.mu.Unlock()
-	if err != nil {
-		if err != storage.NoSuchKeyError {
-			return []byte{}, err
-		}
-
-		bloom = boom.NewDefaultScalableBloomFilter(0.01)
-	}
-
-	var buff bytes.Buffer
-	writer := bufio.NewWriter(&buff)
-	bloom.WriteTo(writer)
-	return buff.Bytes(), nil
+	return bloom.Has(entry), nil
 }

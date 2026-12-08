@@ -7,9 +7,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xunterr/aracno/internal/storage"
-	"github.com/xunterr/aracno/internal/storage/inmem"
+	"github.com/xunterr/aracno/pkg/storage"
 )
+
+type BloomStorage interface {
+	Add(key string, entry []byte) error
+	Has(key string, entry []byte) (bool, error)
+}
 
 type Frontier interface {
 	Get() (*url.URL, time.Time, error)
@@ -26,7 +30,7 @@ type QueueProvider interface {
 type InMemoryQueueProvider struct{}
 
 func (qp InMemoryQueueProvider) Get(host string) (storage.Queue[Url], error) {
-	return inmem.NewQueue[Url](), nil
+	return storage.NewInmemQueue[Url](), nil
 }
 
 type bfFrontierOpts struct {
@@ -74,9 +78,9 @@ type BfFrontier struct {
 	queueMap map[string]*FrontierQueue
 	qmMu     sync.Mutex
 
-	bloom *bloom
+	bloom BloomStorage
 
-	nextQueue *inmem.PriorityQueue[string]
+	nextQueue *storage.PriorityQueue[string]
 	block     *sync.Cond
 
 	responseTime map[string]time.Duration
@@ -90,7 +94,7 @@ type BfFrontier struct {
 }
 
 func NewBfFrontier(qp QueueProvider, bloomStorage BloomStorage, opts ...BfFrontierOption) *BfFrontier {
-	pq := inmem.NewPriorityQueue[string]()
+	pq := storage.NewPriorityQueue[string]()
 
 	defaultOpts := defaultOpts()
 
@@ -108,20 +112,20 @@ func NewBfFrontier(qp QueueProvider, bloomStorage BloomStorage, opts ...BfFronti
 		queueMap: make(map[string]*FrontierQueue),
 		block:    sync.NewCond(new(sync.Mutex)),
 
-		bloom: newBloom(bloomStorage),
+		bloom: bloomStorage,
 
 		responseTime:   make(map[string]time.Duration),
 		nextQueue:      pq,
-		inactiveQueues: inmem.NewQueue[string](),
+		inactiveQueues: storage.NewInmemQueue[string](),
 		onQueueEnd:     make(map[string][]chan struct{}),
 	}
 
-	//	go func() {
-	//		t := time.Tick(time.Duration(time.Second * 2))
-	//		for range t {
-	//			f.displayDebug()
-	//		}
-	//	}()
+	go func() {
+		t := time.Tick(time.Duration(time.Second * 2))
+		for range t {
+			f.displayDebug()
+		}
+	}()
 
 	return f
 }
@@ -152,12 +156,15 @@ func (f *BfFrontier) Get() (*url.URL, time.Time, error) {
 	for {
 		url, accessAt, err := f.getNextUrl()
 		if err != nil {
+			if err == storage.ErrNoNextItem {
+				continue
+			}
 			return nil, time.Time{}, err
 		}
 
 		id := toId(url)
 
-		hit, err := f.bloom.checkBloom(id, []byte(url.String()))
+		hit, err := f.bloom.Has(id, []byte(url.String()))
 		if err != nil {
 			return nil, time.Time{}, err
 		}
@@ -181,12 +188,12 @@ func toId(url *url.URL) string {
 func (f *BfFrontier) getNextUrl() (*url.URL, time.Time, error) {
 	queueIndex, accessAt, ok := f.getNextQueue()
 	if !ok {
-		return nil, time.Time{}, errors.New("Failed to get new queue index")
+		return nil, time.Time{}, errors.New("failed to get new queue index")
 	}
 
-	u, ok := f.dequeueFrom(queueIndex)
-	if !ok {
-		return nil, time.Time{}, errors.New(fmt.Sprintf("Failed to dequeue from queue: %s", queueIndex))
+	u, err := f.dequeueFrom(queueIndex)
+	if err != nil {
+		return nil, time.Time{}, err
 	}
 
 	url, err := url.Parse(u.Url)
@@ -197,22 +204,22 @@ func (f *BfFrontier) getNextUrl() (*url.URL, time.Time, error) {
 	return url, accessAt, nil
 }
 
-func (f *BfFrontier) dequeueFrom(queueId string) (Url, bool) {
+func (f *BfFrontier) dequeueFrom(queueId string) (Url, error) {
 	f.qmMu.Lock()
 	queue, ok := f.queueMap[queueId]
 	f.qmMu.Unlock()
 
 	if !ok {
-		return Url{}, false
+		return Url{}, &storage.NoSuchKeyError{Key: queueId}
 	}
 
-	u, ok := queue.Dequeue()
-	if !ok {
+	u, err := queue.Dequeue()
+	if err != nil {
 		f.swapQueue(queueId)
-		return Url{}, false
+		return Url{}, err
 	}
 
-	return u, true
+	return u, nil
 }
 
 func (f *BfFrontier) swapQueue(queueId string) {
@@ -223,11 +230,10 @@ func (f *BfFrontier) swapQueue(queueId string) {
 
 func (f *BfFrontier) Put(url *url.URL) error {
 	id := toId(url)
-	ok, err := f.bloom.checkBloom(id, []byte(url.String()))
+	ok, err := f.bloom.Has(id, []byte(url.String()))
 	if err != nil {
 		return err
 	}
-
 	if ok {
 		return nil
 	}
@@ -280,7 +286,7 @@ func (f *BfFrontier) MarkProcessed(url *url.URL) error {
 	after := f.getNextRequestTime(id)
 	f.setNextQueue(id, after)
 
-	return f.bloom.addBloom(id, []byte(url.String()))
+	return f.bloom.Add(id, []byte(url.String()))
 }
 
 func (f *BfFrontier) notifyAllOnEnd(queueID string) {
@@ -321,28 +327,6 @@ func (f *BfFrontier) NotifyOnEnd(queueID string) chan struct{} {
 	}
 
 	return ch
-}
-
-func (f *BfFrontier) setQueueLock(queueID string, locked bool) bool {
-	f.qmMu.Lock()
-	queue, ok := f.queueMap[queueID]
-	f.qmMu.Unlock()
-
-	if !ok {
-		var err error
-		queue, err = f.addNewDefaultQueue(queueID)
-		if err != nil {
-			return false
-		}
-	}
-
-	if locked {
-		queue.Lock()
-	} else {
-		queue.Unlock()
-	}
-
-	return true
 }
 
 func (f *BfFrontier) wakeInactiveQueue() {
@@ -432,7 +416,7 @@ func (f *BfFrontier) findAvailableInactiveQueue(depth int) (string, *FrontierQue
 			continue
 		}
 
-		if !inactiveQueue.IsLocked() && !inactiveQueue.IsEmpty() {
+		if !inactiveQueue.IsEmpty() {
 			return inactiveQueueID, inactiveQueue, true
 		} else {
 			f.enqueueInactiveId(inactiveQueueID)
@@ -504,7 +488,7 @@ func (f *BfFrontier) getNextQueue() (string, time.Time, bool) {
 
 func (f *BfFrontier) setNextQueue(queueIndex string, at time.Time) {
 	f.block.L.Lock()
-	f.nextQueue.Push(queueIndex, int(at.UnixMilli()))
+	f.nextQueue.Push(queueIndex, at.UnixMilli())
 	f.block.Signal()
 	f.block.L.Unlock()
 }

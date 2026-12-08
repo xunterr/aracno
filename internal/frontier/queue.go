@@ -1,7 +1,13 @@
 package frontier
 
 import (
-	"github.com/xunterr/aracno/internal/storage"
+	"errors"
+
+	"github.com/xunterr/aracno/pkg/storage"
+)
+
+var (
+	ErrInactive error = errors.New("frontier: queue inactive")
 )
 
 type Url struct {
@@ -12,8 +18,8 @@ type Url struct {
 type FrontierQueue struct {
 	queue         storage.Queue[Url]
 	isActive      bool
-	isLocked      bool
 	sessionBudget uint64
+	err           error
 }
 
 func NewFrontierQueue(from storage.Queue[Url], isActive bool, sessionBudget uint64) *FrontierQueue {
@@ -24,21 +30,24 @@ func NewFrontierQueue(from storage.Queue[Url], isActive bool, sessionBudget uint
 	}
 }
 
-func (q *FrontierQueue) Enqueue(value Url) {
-	q.queue.Push(value)
+func (q *FrontierQueue) Enqueue(value Url) error {
+	return q.queue.Push(value)
 }
 
-func (q *FrontierQueue) Dequeue() (Url, bool) {
+func (q *FrontierQueue) Err() error {
+	return q.err
+}
 
-	if !q.isActive || q.IsLocked() {
-		return Url{}, false
+func (q *FrontierQueue) Dequeue() (Url, error) {
+	if !q.isActive {
+		return Url{}, ErrInactive
 	}
 
 	url, err := q.queue.Pop()
 
 	if err != nil {
 		q.isActive = false
-		return Url{}, false
+		return Url{}, err
 	}
 
 	if q.sessionBudget < uint64(url.Weight) {
@@ -51,7 +60,7 @@ func (q *FrontierQueue) Dequeue() (Url, bool) {
 		q.isActive = false
 	}
 
-	return url, true
+	return url, nil
 }
 
 func (q *FrontierQueue) IsEmpty() bool {
@@ -60,18 +69,6 @@ func (q *FrontierQueue) IsEmpty() bool {
 
 func (q *FrontierQueue) IsActive() bool {
 	return q.isActive
-}
-
-func (q *FrontierQueue) IsLocked() bool {
-	return q.isLocked
-}
-
-func (q *FrontierQueue) Lock() {
-	q.isLocked = true
-}
-
-func (q *FrontierQueue) Unlock() {
-	q.isLocked = false
 }
 
 func (q *FrontierQueue) Reset(sessionBudget uint64) {

@@ -7,8 +7,7 @@ import (
 
 	"github.com/jimsmart/grobotstxt"
 	"github.com/xunterr/aracno/internal/fetcher"
-	"github.com/xunterr/aracno/internal/storage"
-	"github.com/xunterr/aracno/internal/storage/inmem"
+	"github.com/xunterr/aracno/pkg/storage"
 )
 
 type FilterFunc func(url *url.URL) (bool, error)
@@ -48,11 +47,11 @@ func NewRegexFilter(regex string) FilterFunc {
 type robotsFilter struct {
 	fetcher fetcher.Fetcher
 	mu      sync.Mutex
-	cache   *inmem.LruCache[string]
+	cache   *storage.LruCache[string]
 }
 
 func NewRobotsFilter(fetcher fetcher.Fetcher, cacheSize uint) FilterFunc {
-	cache := inmem.NewLruCache[string](cacheSize)
+	cache := storage.NewLruCache[string](cacheSize)
 	robotsFilter := robotsFilter{
 		cache:   cache,
 		fetcher: fetcher,
@@ -78,7 +77,7 @@ func (rf *robotsFilter) getRobots(url *url.URL) (string, error) {
 		return body, nil
 	}
 
-	if err != storage.NoSuchKeyError {
+	if _, ok := err.(*storage.NoSuchKeyError); !ok {
 		return "", err
 	}
 

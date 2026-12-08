@@ -63,7 +63,7 @@ func newRecord(warctype WarcTypeField, data []byte) (*warc.Record, error) {
 
 func fieldsToBytes(fields map[string]string) []byte {
 	var bytes []byte
-	for k, v := range fields{
+	for k, v := range fields {
 		field := fmt.Sprintf("%s: %s\r\n", k, v)
 		bytes = append(bytes, []byte(field)...)
 	}
@@ -98,7 +98,6 @@ func RequestRecord(req *http.Request) (*warc.Record, error) {
 func ResponseRecord(res *http.Response) (*warc.Record, error) {
 	bytes, err := httputil.DumpResponse(res, true)
 	if err != nil {
-		println("here")
 		return nil, err
 	}
 	record, err := newRecord(Response, bytes)
@@ -147,7 +146,7 @@ func MetadataRecord(fields map[string]string, target string) (*warc.Record, erro
 	return record, nil
 }
 
-func Capture(base *warc.Record, concurrent []*warc.Record){
+func Capture(base *warc.Record, concurrent []*warc.Record) {
 	for _, r := range concurrent {
 
 		r.Header.Set(string(WarcDate), base.Header.Get(string(WarcDate)))

@@ -37,10 +37,10 @@ func WithBatchPeriod(ms int) DistributedOption {
 type DistributedFrontier struct {
 	logger *zap.SugaredLogger
 
-	peer    *p2p.Peer
-	ring    *cluster.Ring
-	cluster cluster.Cluster
-	opts    distributedOptions
+	peer     *p2p.Peer
+	resolver cluster.RingResolver
+	cluster  cluster.Cluster
+	opts     distributedOptions
 
 	frontier *BfFrontier
 
@@ -56,7 +56,7 @@ type DistributedConfig struct {
 
 func NewDistributed(logger *zap.Logger, peer *p2p.Peer,
 	frontier *BfFrontier, cluster cluster.Cluster,
-	ring *cluster.Ring, opts ...DistributedOption) (*DistributedFrontier, error) {
+	resolver cluster.RingResolver, opts ...DistributedOption) (*DistributedFrontier, error) {
 
 	defaultOpts := &distributedOptions{
 		batchPeriodMs: 40_000,
@@ -69,7 +69,7 @@ func NewDistributed(logger *zap.Logger, peer *p2p.Peer,
 	d := &DistributedFrontier{
 		logger:   logger.Sugar(),
 		peer:     peer,
-		ring:     ring,
+		resolver: resolver,
 		cluster:  cluster,
 		frontier: frontier,
 		batches:  make(map[string][]string),
@@ -100,15 +100,12 @@ func (d *DistributedFrontier) MarkProcessed(u *url.URL) error {
 }
 
 func (d *DistributedFrontier) Put(u *url.URL) error {
-	succ, err := d.ring.Resolve(cluster.MakeToken([]byte(toId(u))), 1)
-	if err != nil {
-		return err
-	}
+	succ := d.resolver.Resolve(cluster.MakeToken([]byte(toId(u))), 1)
 	if len(succ) < 1 {
 		return nil
 	}
 
-	if succ == nil || d.cluster.Local().Equals(succ[0]) {
+	if succ == nil || d.cluster.Local().Equal(succ[0]) {
 		return d.frontier.Put(u)
 	} else {
 		d.batch(u)
@@ -172,15 +169,11 @@ func (d *DistributedFrontier) sendBatches() {
 	d.batchMu.Lock()
 	defer d.batchMu.Unlock()
 	for k, v := range d.batches {
-		succ, err := d.ring.Resolve(cluster.MakeToken([]byte(k)), 1)
-		if err != nil {
-			d.logger.Infow("Failed to write to node %s: %s", k, err.Error())
-			continue
-		}
+		succ := d.resolver.Resolve(cluster.MakeToken([]byte(k)), 1)
 		if len(succ) < 1 {
 			continue
 		}
-		err = d.writeBatch(succ[0].Addr(), v)
+		err := d.writeBatch(succ[0].Addr(), v)
 		if err != nil {
 			d.logger.Infow("Failed to write to node %s: %s", k, err.Error())
 			continue

@@ -47,7 +47,7 @@ func (sn *SwimNode) Addr() string {
 	return sn.n.Address()
 }
 func (sn *SwimNode) Meta() []byte { return sn.n.Meta }
-func (sn *SwimNode) Equals(n cluster.Node) bool {
+func (sn *SwimNode) Equal(n cluster.Node) bool {
 	return bytes.Equal(sn.ID(), n.ID())
 }
 

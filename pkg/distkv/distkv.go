@@ -19,8 +19,8 @@ type DistKVOpts struct {
 	Logger *zap.Logger
 	Rpc    *p2p.Peer
 
-	Cluster cluster.Cluster
-	Ring    *cluster.Ring
+	Cluster  cluster.Cluster
+	Resolver cluster.RingResolver
 
 	// optional; default: timed scheduler (15min)
 	Scheduler backend.RecordScheduler
@@ -94,12 +94,12 @@ func bootstrapAE(backend backend.LocalBackend, opts DistKVOpts) error {
 	x.Handle(opts.Rpc)
 
 	ae := ae.NewAntiEntropy(ae.AntiEntropyOpts{
-		Logger:  opts.Logger,
-		Cluster: opts.Cluster,
-		Ring:    opts.Ring,
-		N:       opts.AntiEntropyConfig.Range,
-		Schema:  ae.Schema{Tables: opts.Tables},
-		Backend: backend,
+		Logger:   opts.Logger,
+		Cluster:  opts.Cluster,
+		Resolver: opts.Resolver,
+		N:        opts.AntiEntropyConfig.Range,
+		Schema:   ae.Schema{Tables: opts.Tables},
+		Backend:  backend,
 		ResolveTree: func(node cluster.Node, tc ae.TreeConf) (ae.MerkleTree, error) {
 			return aerpc.NewRemoteTree(opts.Rpc, node, tc)
 		},

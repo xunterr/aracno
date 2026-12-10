@@ -156,7 +156,7 @@ func (p *Proxy) Write(partKey key, upd map[string][]Op) (OpResult[struct{}], err
 		return OpResult[struct{}]{}, err
 	}
 
-	if !plan.Coordinator.Equals(p.cluster.Local()) {
+	if !plan.Coordinator.Equal(p.cluster.Local()) {
 		p.logger.Debug(
 			"proxy: forwarding to coordinator",
 			zap.String("coordinator", plan.Coordinator.Addr()),

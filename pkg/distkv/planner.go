@@ -34,25 +34,22 @@ type Planner interface {
 }
 
 type planner struct {
-	n, w, r int
-	ring    *cluster.Ring
+	n, w, r  int
+	resolver cluster.RingResolver
 }
 
-func NewPlanner(ring *cluster.Ring, n int, w int, r int) Planner {
+func NewPlanner(resolver cluster.RingResolver, n int, w int, r int) Planner {
 	n = max(n, max(w, r))
-	return planner{n, w, r, ring}
+	return planner{n, w, r, resolver}
 }
 
 func (p planner) PlanFor(partKey key) (Plan, error) {
 	token := partKey()
-	nodes, err := p.ring.Resolve(token, p.n)
-	if err != nil {
-		return Plan{}, err
-	}
-
+	nodes := p.resolver.Resolve(token, p.n)
 	w := p.w
 	r := p.r
 
+	var err error
 	if len(nodes) < p.n {
 		err = ErrTooFewNodes
 		n := min(len(nodes), p.n)

@@ -93,7 +93,7 @@ func compareTrees(t1 MerkleTree, t2 MerkleTree) ([]cluster.Range, error) {
 			return nil, err
 		}
 		return append(
-			r, l...,
+			l, r...,
 		), nil
 	}
 	return []cluster.Range{}, nil
@@ -117,6 +117,7 @@ func bottomTopTree(leaves []*localTree) (*localTree, error) {
 		hash := make([]byte, len(left.hash))
 		subtle.XORBytes(hash, left.hash, right.hash)
 		tree = append(tree, &localTree{
+			depth: left.depth + 1,
 			span: cluster.Range{
 				Start: left.span.Start,
 				End:   right.span.End,
@@ -142,9 +143,9 @@ type Schema struct {
 type AntiEntropyOpts struct {
 	Logger *zap.Logger
 
-	Cluster cluster.Cluster
-	Ring    *cluster.Ring
-	N       int
+	Cluster  cluster.Cluster
+	Resolver cluster.RingResolver
+	N        int
 
 	Schema Schema
 
@@ -158,7 +159,7 @@ func NewAntiEntropy(opts AntiEntropyOpts) *AntiEntropy {
 	return &AntiEntropy{
 		logger:      opts.Logger,
 		cluster:     opts.Cluster,
-		ring:        opts.Ring,
+		resolver:    opts.Resolver,
 		n:           opts.N,
 		schema:      opts.Schema,
 		backend:     opts.Backend,
@@ -170,9 +171,9 @@ func NewAntiEntropy(opts AntiEntropyOpts) *AntiEntropy {
 type AntiEntropy struct {
 	logger *zap.Logger
 
-	cluster cluster.Cluster
-	ring    *cluster.Ring
-	n       int
+	cluster  cluster.Cluster
+	resolver cluster.RingResolver
+	n        int
 
 	schema Schema
 
@@ -197,7 +198,7 @@ func (ae *AntiEntropy) Run(ctx context.Context, d time.Duration) {
 }
 
 func (ae *AntiEntropy) antiEntropy() {
-	ranges := ae.ring.Ranges(ae.cluster.Local())
+	ranges := ae.resolver.Ranges(ae.cluster.Local())
 	for _, r := range ranges {
 		if err := ae.repairRange(r); err != nil {
 			ae.logger.Error(
@@ -211,20 +212,16 @@ func (ae *AntiEntropy) antiEntropy() {
 }
 
 func (ae *AntiEntropy) repairRange(r cluster.Range) error {
-	group, err := ae.ring.Resolve(r.End, ae.n)
-	if err != nil {
-		return err
-	}
-
+	group := ae.resolver.Resolve(r.Start, ae.n)
 	var errs []error
 	for _, table := range ae.schema.Tables {
-		if err = ae.repairTable(r, table, group); err != nil {
+		if err := ae.repairTable(r, table, group); err != nil {
 			errs = append(errs, err)
 			continue
 		}
 	}
 
-	return errors.Join(err)
+	return errors.Join(errs...)
 }
 
 func (ae *AntiEntropy) repairTable(r cluster.Range, table string, group []cluster.Node) error {
@@ -237,6 +234,9 @@ func (ae *AntiEntropy) repairTable(r cluster.Range, table string, group []cluste
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, n := range group {
+		if n.Equal(ae.cluster.Local()) {
+			continue
+		}
 		wg.Add(1)
 		go func(n cluster.Node) {
 			defer wg.Done()

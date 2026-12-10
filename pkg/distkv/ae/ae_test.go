@@ -55,7 +55,7 @@ func TestCompareTrees(t *testing.T) {
 	build := func(a, b, c, d byte) *localTree {
 		tree, err := bottomTopTree([]*localTree{leaf(0, 10, a), leaf(10, 20, b), leaf(20, 30, c), leaf(30, 40, d)})
 		if err != nil {
-			t.Fatalf(err.Error())
+			t.Fatal(err.Error())
 		}
 		return tree
 	}

@@ -26,6 +26,17 @@ func (t Token) Bytes() []byte {
 	return bytes
 }
 
+func MakeToken(key []byte) Token {
+	return Token(murmur3.Sum64(key))
+}
+
+func makeTokenWithSalt(key []byte, salt byte) Token {
+	buf := make([]byte, len(key)+1)
+	copy(buf, key)
+	buf[len(key)] = salt
+	return Token(murmur3.Sum64(buf))
+}
+
 // Range represents [start, end) range of tokens
 type Range struct {
 	Start Token
@@ -65,35 +76,26 @@ func (r Range) Split(n int) []Range {
 	return ranges
 }
 
-type RingRecord struct {
-	pos  Token
-	node Node
+// Determines nodes positions on a ring
+type Positioner interface {
+	Positions(Node) []RingPos
 }
 
-type Ring struct {
-	records []RingRecord
-	rMu     sync.RWMutex
-}
-
-type PartitionStrategy interface {
-	Partitions(Node) []RingRecord
-}
-
-type DefaultPartitionStrategy struct {
+type DefaultPositioner struct {
 	vnodes byte
 }
 
-func UseDefaultPartitionStrategy(vnodes byte) *DefaultPartitionStrategy {
-	return &DefaultPartitionStrategy{
+func UseDefaultPositioner(vnodes byte) *DefaultPositioner {
+	return &DefaultPositioner{
 		vnodes: vnodes,
 	}
 }
 
-func (ps *DefaultPartitionStrategy) Partitions(n Node) []RingRecord {
-	vnodes := make([]RingRecord, ps.vnodes)
+func (ps *DefaultPositioner) Positions(n Node) []RingPos {
+	vnodes := make([]RingPos, ps.vnodes)
 	var i byte = 0
 	for ; i < ps.vnodes; i++ {
-		vnodes[i] = RingRecord{
+		vnodes[i] = RingPos{
 			node: n,
 			pos:  makeTokenWithSalt(n.ID(), i),
 		}
@@ -101,36 +103,42 @@ func (ps *DefaultPartitionStrategy) Partitions(n Node) []RingRecord {
 	return vnodes
 }
 
-func makeTokenWithSalt(key []byte, salt byte) Token {
-	buf := make([]byte, len(key)+1)
-	copy(buf, key)
-	buf[len(key)] = salt
-	return Token(murmur3.Sum64(buf))
+type RingPos struct {
+	pos  Token
+	node Node
 }
 
-func NewRingRouter(cluster Cluster, strat PartitionStrategy) *Ring {
-	router := &Ring{
-		records: make([]RingRecord, 0),
+// Ring represents an in-memory view of cluster ring derived from the membership
+type Ring struct {
+	sync.RWMutex
+	records []RingPos
+}
+
+func NewRing(cluster Cluster, positioner Positioner) *Ring {
+	ring := &Ring{
+		records: make([]RingPos, 0),
 	}
-	router.add(strat.Partitions(cluster.Local())...)
+	ring.add(positioner.Positions(cluster.Local())...)
 
 	cluster.OnEvent(func(ce ClusterEvent) {
 		switch ce.Type {
 		case EventJoin:
-			if !ce.Node.Equals(cluster.Local()) {
-				router.add(strat.Partitions(ce.Node)...)
+			if !ce.Node.Equal(cluster.Local()) {
+				ring.add(positioner.Positions(ce.Node)...)
 			}
 		case EventLeave:
-			router.RemoveByNode(ce.Node)
+			ring.remove(func(el RingPos) bool {
+				return !bytes.Equal(el.node.ID(), ce.Node.ID())
+			})
 		}
 	})
 
-	return router
+	return ring
 }
 
-func (r *Ring) add(rec ...RingRecord) {
-	r.rMu.Lock()
-	defer r.rMu.Unlock()
+func (r *Ring) add(rec ...RingPos) {
+	r.Lock()
+	defer r.Unlock()
 
 	r.records = append(r.records, rec...)
 	sort.Slice(r.records, func(i, j int) bool {
@@ -138,27 +146,9 @@ func (r *Ring) add(rec ...RingRecord) {
 	})
 }
 
-func (r *Ring) RemoveByNode(n Node) {
-	r.remove(func(el RingRecord) bool {
-		return !bytes.Equal(el.node.ID(), n.ID())
-	})
-}
-
-func (r *Ring) Remove(rec ...RingRecord) {
-	m := make(map[Token]struct{}, len(rec))
-	for _, v := range rec {
-		m[v.pos] = struct{}{}
-	}
-
-	r.remove(func(el RingRecord) bool {
-		_, ok := m[el.pos]
-		return !ok
-	})
-}
-
-func (r *Ring) remove(f func(el RingRecord) bool) {
-	r.rMu.Lock()
-	defer r.rMu.Unlock()
+func (r *Ring) remove(f func(el RingPos) bool) {
+	r.Lock()
+	defer r.Unlock()
 	n := 0
 	for _, rec := range r.records {
 		if f(rec) {
@@ -169,55 +159,125 @@ func (r *Ring) remove(f func(el RingRecord) bool) {
 	r.records = r.records[:n]
 }
 
-// Resolves a token into at least N distinct nodes
-func (r *Ring) Resolve(token Token, n int) ([]Node, error) {
-	r.rMu.RLock()
-	defer r.rMu.RUnlock()
-	if len(r.records) == 0 {
-		return nil, nil
-	}
+func (r *Ring) read(f func(p []RingPos)) {
+	r.RLock()
+	defer r.RUnlock()
+	f(r.records)
+}
 
-	succIdx := sort.Search(len(r.records), func(i int) bool {
-		return r.records[i].pos >= token
+// Determines how Tokens are distributed among nodes
+type RingResolver interface {
+	// Resolves a token into at least N distinct nodes
+	Resolve(token Token, n int) []Node
+	// Returns token ranges owned by a node
+	Ranges(n Node) []Range
+}
+
+type SimpleRingResolver struct {
+	ring *Ring
+}
+
+func NewSimpleRingResolver(r *Ring) *SimpleRingResolver {
+	return &SimpleRingResolver{r}
+}
+
+func (srr *SimpleRingResolver) Resolve(token Token, n int) []Node {
+	succ := make([]Node, 0)
+	srr.ring.read(func(p []RingPos) {
+		succ = findN(p, token, n)
 	})
 
+	return succ
+}
+
+func (srr *SimpleRingResolver) Ranges(n Node) []Range {
+	ranges := make([]Range, 0, len(srr.ring.records))
+	srr.ring.read(func(p []RingPos) {
+		if len(p) == 0 {
+			return
+		}
+
+		pred := p[len(srr.ring.records)-1].pos
+		for _, rec := range p {
+			if rec.node.Equal(n) {
+				ranges = append(ranges, Range{
+					Start: pred + 1,
+					End:   rec.pos + 1,
+				})
+			}
+			pred = rec.pos
+		}
+	})
+	return ranges
+}
+
+type PartitionedRingResolver struct {
+	ring    *Ring
+	partLen uint64
+}
+
+func NewPartitionedRingResolver(ring *Ring, partNum uint64) *PartitionedRingResolver {
+	return &PartitionedRingResolver{
+		ring:    ring,
+		partLen: math.MaxUint64 / partNum,
+	}
+}
+
+func (prr *PartitionedRingResolver) Resolve(token Token, n int) []Node {
+	partIdx := (uint64(token) - 1) / prr.partLen
+	bound := (partIdx + 1) * prr.partLen
+	succ := make([]Node, 0)
+	prr.ring.read(func(p []RingPos) {
+		succ = findN(p, Token(bound), n)
+	})
+	return succ
+}
+
+func (prr *PartitionedRingResolver) Ranges(n Node) []Range {
+	ranges := make([]Range, 0)
+	prr.ring.read(func(p []RingPos) {
+		if len(p) == 0 {
+			return
+		}
+		prev := p[len(p)-1]
+		for _, pos := range p {
+			if !pos.node.Equal(n) {
+				prev = pos
+				continue
+			}
+			prevPart := uint64(prev.pos) / prr.partLen
+			thisPart := uint64(pos.pos) / prr.partLen
+			left := prevPart * prr.partLen
+			right := thisPart * prr.partLen
+			if left == right && prev.pos < pos.pos {
+				prev = pos
+				continue
+			}
+			ranges = append(ranges, Range{
+				Start: Token(left + 1),
+				End:   Token(right + 1),
+			})
+			prev = pos
+		}
+	})
+	return ranges
+}
+
+// Finds N unique successor nodes after pos
+func findN(p []RingPos, pos Token, n int) []Node {
 	succ := make([]Node, 0, n)
 	seen := make(map[string]struct{})
-	for i := 0; i < len(r.records) && len(succ) < n; i++ {
-		idx := (succIdx + i) % len(r.records)
-		node := r.records[idx].node
+	succIdx := sort.Search(len(p), func(i int) bool {
+		return p[i].pos >= pos
+	})
+	for i := 0; i < len(p) && len(succ) < n; i++ {
+		idx := (succIdx + i) % len(p)
+		node := p[idx].node
 		if _, ok := seen[string(node.ID())]; ok {
 			continue
 		}
 		succ = append(succ, node)
 		seen[string(node.ID())] = struct{}{}
 	}
-
-	return succ, nil
-}
-
-// Returns token ranges owned by a node
-func (r *Ring) Ranges(n Node) []Range {
-	r.rMu.RLock()
-	defer r.rMu.RUnlock()
-	if len(r.records) == 0 {
-		return nil
-	}
-
-	pred := r.records[len(r.records)-1].pos
-	ranges := make([]Range, 0, len(r.records))
-	for _, rec := range r.records {
-		if rec.node.Equals(n) {
-			ranges = append(ranges, Range{
-				Start: pred + 1,
-				End:   rec.pos + 1,
-			})
-		}
-		pred = rec.pos
-	}
-	return ranges
-}
-
-func MakeToken(key []byte) Token {
-	return Token(murmur3.Sum64(key))
+	return succ
 }

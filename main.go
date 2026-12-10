@@ -215,13 +215,14 @@ func main() {
 		}
 	}
 
-	ring := cluster.NewRingRouter(clust, cluster.UseDefaultPartitionStrategy(byte(conf.Distributed.VnodeNum)))
+	ring := cluster.NewRing(clust, cluster.UseDefaultPositioner(byte(conf.Distributed.VnodeNum)))
+	resolver := cluster.NewPartitionedRingResolver(ring, 128)
 	coord, err := distkv.Bootstrap(distkv.DistKVOpts{
 		Logger: defaultLogger,
 		Rpc:    peer,
 
-		Cluster: clust,
-		Ring:    ring,
+		Cluster:  clust,
+		Resolver: resolver,
 
 		DbPath: "data",
 		Tables: []string{"default", "blooms", "queues"},
@@ -230,12 +231,12 @@ func main() {
 		logger.Fatalf("Failed to bootstrap a distributed kv: %s", err.Error())
 	}
 
-	planner := distkv.NewPlanner(ring, 3, 2, 2)
+	planner := distkv.NewPlanner(resolver, 3, 2, 2)
 
 	proxy := distkv.NewProxy(defaultLogger, coord, planner, clust, peer)
 	quicktest(proxy, int(addr.Port()))
 	return
-	frontier := makeFrontier(defaultLogger, conf, proxy, clust, ring, peer)
+	frontier := makeFrontier(defaultLogger, conf, proxy, clust, resolver, peer)
 
 	urls, err := readSeed(conf.Seed)
 	if err != nil {
@@ -277,7 +278,7 @@ func makeFrontier(
 	conf *Config,
 	proxy *distkv.Proxy,
 	clust cluster.Cluster,
-	ring *cluster.Ring,
+	resolver cluster.RingResolver,
 	peer *p2p.Peer,
 ) frontier.Frontier {
 	l := logger.Sugar()
@@ -307,7 +308,7 @@ func makeFrontier(
 	}
 
 	frontier, err := frontier.NewDistributed(logger, peer,
-		base, clust, ring, distOpts...)
+		base, clust, resolver, distOpts...)
 
 	if err != nil {
 		l.Fatalf("Failed to init frontier: %s", err.Error())

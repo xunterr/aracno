@@ -21,7 +21,7 @@ type Node interface {
 	ID() []byte
 	Addr() string
 	Meta() []byte
-	Equals(Node) bool
+	Equal(Node) bool
 }
 
 type ClusterEventHandler func(ClusterEvent)

@@ -82,7 +82,7 @@ func (c *Coordinator) Write(
 	plan Plan,
 ) (OpResult[struct{}], error) {
 	local := c.cluster.Local()
-	if !local.Equals(plan.Coordinator) {
+	if !local.Equal(plan.Coordinator) {
 		return OpResult[struct{}]{}, ErrWrongCoord
 	}
 
@@ -179,7 +179,7 @@ func (c *Coordinator) ReadLocal(token []byte, q map[string]Selector) (QueryResul
 }
 
 func (c *Coordinator) read(token []byte, q map[string]backend.Selector, n cluster.Node) (backend.QueryResult, error) {
-	if n.Equals(c.cluster.Local()) {
+	if n.Equal(c.cluster.Local()) {
 		return c.ReadLocal(token, q)
 	}
 	remote := c.remote(n)
